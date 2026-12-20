@@ -3,8 +3,8 @@
 浏览器扩展：定时把浏览器里 gemini.google.com 的登录 cookie 推到你自己部署的
 gemini-web2api-go（`POST /admin/api/cookies/sync`），省掉手动重新导出。
 
-浏览器开着时会自己轮转登录 cookie，扩展每隔几分钟读一次当前值推上去，另外
-`__Secure-1PSIDTS` 等关键项一变化，30 秒内就会再推一次。
+浏览器开着时会自己轮转登录 cookie：关键项（`__Secure-1PSIDTS` 等）一变化，扩展去抖
+250ms 后就会立刻推送；另外按设定的同步间隔定时补推兜底。
 
 ## 安装
 
@@ -21,6 +21,7 @@ gemini-web2api-go（`POST /admin/api/cookies/sync`），省掉手动重新导出
 - **服务器地址**：例如 `https://your-server:8080`。保存时浏览器会请求访问这个地址的权限。
   不是 HTTPS 的地址会提示风险，cookie 会明文传输，只建议在本机或内网这样用。
 - **管理 token**：服务端的 `ADMIN_TOKEN`，没设可以留空。
+- **同步间隔**：定时兜底推送的间隔（分钟，默认 10）；关键 cookie 变化时仍会立刻推送（250ms 去抖）。
 - **账号**：同一个浏览器登了多个 Google 号时，每个号填一行，序号就是浏览器里的登录顺序
   （`/u/0/`、`/u/1/`）。
 

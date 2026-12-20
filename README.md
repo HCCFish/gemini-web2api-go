@@ -638,7 +638,7 @@ JSON 形式 `{"cookie": "SID=...; ...", "sapisid": "..."}` 也吃。带 `SAPISID
 > 在 google.com 的页面上导出、或者只抄了上面前七项，都会漏掉它，要在 **gemini.google.com 的页面上**导出。
 
 **浏览器扩展自动同步**：仓库的 `extension/` 目录是一个浏览器扩展（Firefox / Chrome / Edge），每隔几分钟
-把浏览器里当前的 gemini.google.com cookie 推到 `POST /admin/api/cookies/sync`，关键项一变化 30 秒内再推一次，
+把浏览器里当前的 gemini.google.com cookie 推到 `POST /admin/api/cookies/sync`，关键项一变化立刻推送（250ms 去抖），
 省掉手动重导。服务端按 `SAPISID + __Secure-1PSID` 加账号序号找到对应账号更新，找不到就新建；被自动停用的号同步到
 新 cookie 后重新启用。浏览器关着时不同步。安装和设置见 [`extension/README.md`](extension/README.md)。
 接口也可以自己调：body `{"cookie": "<整串或 JSON 数组>", "authuser": 0, "label": "可选"}`，带 `Authorization: Bearer <admin token>`。

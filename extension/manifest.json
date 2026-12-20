@@ -1,11 +1,14 @@
 {
   "manifest_version": 3,
   "name": "Gemini Web2API Cookie Sync",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "description": "定时把浏览器里 gemini.google.com 的登录 cookie 推送到你自己部署的 gemini-web2api-go。",
   "permissions": ["cookies", "alarms", "storage"],
   "host_permissions": ["https://*.google.com/*", "http://google.com/*"],
   "optional_host_permissions": ["http://*/*", "https://*/*"],
+  "content_security_policy": {
+    "extension_pages": "script-src 'self'; object-src 'self'"
+  },
   "background": {
     "service_worker": "background.js",
     "scripts": ["background.js"]

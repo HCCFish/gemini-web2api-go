@@ -9,7 +9,6 @@ const api = globalThis.browser ?? globalThis.chrome;
 const GEMINI_URL = "https://gemini.google.com/";
 const SYNC_PATH = "/admin/api/cookies/sync";
 const ALARM_PERIODIC = "periodic-sync";
-const ALARM_SOON = "sync-soon";
 // 这几项变了说明登录态轮转过，尽快推一次。
 const WATCHED = new Set(["__Secure-1PSIDTS", "__Secure-1PSID", "OSID", "SAPISID"]);
 
@@ -92,16 +91,26 @@ api.storage.onChanged.addListener((changes, area) => {
 });
 
 api.alarms.onAlarm.addListener((alarm) => {
-  if (alarm.name === ALARM_PERIODIC || alarm.name === ALARM_SOON) {
-    syncOnce(alarm.name === ALARM_SOON ? "cookie 变化" : "定时");
-  }
+  if (alarm.name === ALARM_PERIODIC) syncOnce("定时");
 });
 
-// cookie 一轮转可能连着变好几项，用一个 30 秒后的闹钟合并成一次推送。
+// cookie 一轮转可能连着变好几项：用 250ms 去抖合并成一次推送，避免 30 秒闹钟窗口里旧票失效。
+let soonTimer = null;
+let soonSyncing = false;
+let soonPending = false;
+function pushSoon() {
+  if (soonSyncing) { soonPending = true; return; }
+  soonSyncing = true;
+  syncOnce("cookie 变化").finally(() => {
+    soonSyncing = false;
+    if (soonPending) { soonPending = false; pushSoon(); }
+  });
+}
 api.cookies.onChanged.addListener(({ cookie, removed }) => {
   if (removed || !WATCHED.has(cookie.name)) return;
   if (!cookie.domain.replace(/^\./, "").endsWith("google.com")) return;
-  api.alarms.create(ALARM_SOON, { delayInMinutes: 0.5 });
+  if (soonTimer) clearTimeout(soonTimer);
+  soonTimer = setTimeout(() => { soonTimer = null; pushSoon(); }, 250);
 });
 
 api.runtime.onMessage.addListener((msg, _sender, sendResponse) => {

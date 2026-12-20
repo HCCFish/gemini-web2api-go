@@ -52,7 +52,8 @@ async function save() {
   try {
     const u = new URL($("server").value.trim());
     if (u.protocol !== "http:" && u.protocol !== "https:") throw new Error();
-    origin = u.origin;
+    // Firefox 的 host permission 匹配模式不能带端口，带端口调 permissions.request 会失败
+    origin = /Firefox\//.test(navigator.userAgent) ? `${u.protocol}//${u.hostname}` : u.origin;
     // 保留路径：服务部署在反代子路径下时，接口要拼在路径后面
     server = (u.origin + u.pathname).replace(/\/+$/, "");
   } catch (_) {
