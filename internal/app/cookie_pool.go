@@ -196,6 +196,10 @@ func accountByID(id int64) *CookieAccount {
 
 // accountDelete 删除一条。
 func accountDelete(id int64) error {
+	accountCookieMu.Lock()
+	delete(accountCookieGen, id)
+	delete(accountSupersededTS, id)
+	accountCookieMu.Unlock()
 	_, err := getDB().Exec(`DELETE FROM accounts WHERE id=?`, id)
 	return err
 }
@@ -872,6 +876,30 @@ func cookieIdentity(cookie string) string {
 	return sapisid + "|" + psid
 }
 
+var (
+	accountCookieMu     sync.Mutex
+	accountCookieGen    = map[int64]uint64{}
+	accountSupersededTS = map[int64]map[string]struct{}{}
+)
+
+func accountCookieGeneration(id int64) uint64 {
+	accountCookieMu.Lock()
+	defer accountCookieMu.Unlock()
+	return accountCookieGen[id]
+}
+
+func noteSupersededPSIDTSLocked(id int64, oldTS string) {
+	if oldTS == "" {
+		return
+	}
+	seen := accountSupersededTS[id]
+	if seen == nil || len(seen) >= 16 {
+		seen = map[string]struct{}{}
+		accountSupersededTS[id] = seen
+	}
+	seen[oldTS] = struct{}{}
+}
+
 // updateAccountCookie 把刷新后的 cookie 写回账号。
 //
 // 写之前先比对身份：合并 Set-Cookie 时上游理论上可以把整套会话换掉（比如响应里
@@ -882,14 +910,75 @@ func updateAccountCookie(id int64, cookie string) {
 	if id <= 0 || cookie == "" {
 		return
 	}
+	accountCookieMu.Lock()
+	defer accountCookieMu.Unlock()
 	var cur string
 	if err := getDB().QueryRow(`SELECT cookie FROM accounts WHERE id=?`, id).Scan(&cur); err == nil {
+		if cookie == cur {
+			return
+		}
 		if got, want := cookieIdentity(cookie), cookieIdentity(cur); got != want {
 			logf("[cookie] 账号 #%d 的刷新结果身份对不上，已丢弃不写回", id)
 			return
 		}
 	}
-	_, _ = getDB().Exec(`UPDATE accounts SET cookie=? WHERE id=?`, cookie, id)
+	if _, err := getDB().Exec(`UPDATE accounts SET cookie=? WHERE id=?`, cookie, id); err == nil {
+		accountCookieGen[id]++
+	}
+}
+
+// mergeAccountSetCookies 在串行锁下把本次响应的 Set-Cookie 合并到数据库最新的 cookie 上。
+//
+// checkStale=true 用于普通对话请求：如果请求在飞期间同步或保活已经推进了账号代际
+// （或 __Secure-1PSIDTS 已变化），就跳过写回，避免长请求用旧会话的响应头盖掉新 cookie。
+// checkStale=false 用于保活轮转：始终合并到库里最新值并推进代际，同时记住被换掉的旧
+// __Secure-1PSIDTS，防止浏览器的定时同步把刚轮转出来的票退回旧值。
+func mergeAccountSetCookies(id int64, setCookie []string, baseCookie string, baseGen uint64, checkStale bool) (oldCur, updated string, wrote bool) {
+	if id <= 0 || len(setCookie) == 0 {
+		return "", baseCookie, false
+	}
+	accountCookieMu.Lock()
+	defer accountCookieMu.Unlock()
+	var cur string
+	if err := getDB().QueryRow(`SELECT cookie FROM accounts WHERE id=?`, id).Scan(&cur); err != nil || cur == "" {
+		return "", baseCookie, false
+	}
+	if checkStale {
+		if accountCookieGen[id] != baseGen {
+			return cur, cur, false
+		}
+		curTS := cookieValue(cur, "__Secure-1PSIDTS")
+		baseTS := cookieValue(baseCookie, "__Secure-1PSIDTS")
+		if curTS != "" && baseTS != "" && curTS != baseTS {
+			return cur, cur, false
+		}
+	}
+	merged := mergeSetCookie(cur, setCookie)
+	if merged == cur {
+		return cur, cur, false
+	}
+	if got, want := cookieIdentity(merged), cookieIdentity(cur); got != want {
+		logf("[cookie] 账号 #%d 的刷新结果身份对不上，已丢弃不写回", id)
+		return cur, cur, false
+	}
+	if _, err := getDB().Exec(`UPDATE accounts SET cookie=? WHERE id=?`, merged, id); err != nil {
+		return cur, cur, false
+	}
+	if !checkStale {
+		accountCookieGen[id]++
+		newTS := cookieValue(merged, "__Secure-1PSIDTS")
+		curTS := cookieValue(cur, "__Secure-1PSIDTS")
+		baseTS := cookieValue(baseCookie, "__Secure-1PSIDTS")
+		if newTS != "" {
+			if curTS != "" && curTS != newTS {
+				noteSupersededPSIDTSLocked(id, curTS)
+			}
+			if baseTS != "" && baseTS != newTS {
+				noteSupersededPSIDTSLocked(id, baseTS)
+			}
+		}
+	}
+	return cur, merged, true
 }
 
 // markXSRFFailure 记一次取 XSRF（抓 /app）失败：是 cookie 的错才累加失败计数，
@@ -1024,52 +1113,77 @@ func accountSync(label string, authuser int, cookie string) (accountSyncResult, 
 	label = strings.TrimSpace(label)
 	warnMissingOSID(label, c)
 
-	accts := accountList()
-	var hit *CookieAccount
-	ident := cookieIdentity(c)
-	for i := range accts {
-		if accts[i].AuthUser == authuser && cookieIdentity(accts[i].Cookie) == ident {
-			hit = &accts[i]
-			break
-		}
-	}
-	if hit == nil && label != "" {
+	var oldCookie string
+	res, err := func() (accountSyncResult, error) {
+		accountCookieMu.Lock()
+		defer accountCookieMu.Unlock()
+
+		accts := accountList()
+		var hit *CookieAccount
+		ident := cookieIdentity(c)
 		for i := range accts {
-			if accts[i].AuthUser == authuser && strings.EqualFold(strings.TrimSpace(accts[i].Label), label) {
+			if accts[i].AuthUser == authuser && cookieIdentity(accts[i].Cookie) == ident {
 				hit = &accts[i]
 				break
 			}
 		}
-	}
-
-	if hit == nil {
-		id, err := accountInsert(label, c, "由浏览器扩展同步")
-		if err != nil {
-			return accountSyncResult{}, err
-		}
-		if authuser != 0 {
-			if err := accountSetAuthUser(id, authuser); err != nil {
-				return accountSyncResult{}, err
+		if hit == nil && label != "" {
+			for i := range accts {
+				if accts[i].AuthUser == authuser && strings.EqualFold(strings.TrimSpace(accts[i].Label), label) {
+					hit = &accts[i]
+					break
+				}
 			}
 		}
-		return accountSyncResult{ID: id, Action: "added"}, nil
-	}
 
-	if hit.Cookie == c && hit.FailCount == 0 {
-		return accountSyncResult{ID: hit.ID, Action: "unchanged"}, nil
+		if hit == nil {
+			id, err := accountInsert(label, c, "由浏览器扩展同步")
+			if err != nil {
+				return accountSyncResult{}, err
+			}
+			if authuser != 0 {
+				if err := accountSetAuthUser(id, authuser); err != nil {
+					return accountSyncResult{}, err
+				}
+			}
+			return accountSyncResult{ID: id, Action: "added"}, nil
+		}
+
+		if hit.Cookie == c && hit.FailCount == 0 {
+			return accountSyncResult{ID: hit.ID, Action: "unchanged"}, nil
+		}
+		// 账号健康时，浏览器定时同步重推的旧 __Secure-1PSIDTS 不能把刚轮转出来的票退回去。
+		if hit.Status == "enabled" && hit.FailCount == 0 && cookieIdentity(hit.Cookie) == ident {
+			inTS := cookieValue(c, "__Secure-1PSIDTS")
+			curTS := cookieValue(hit.Cookie, "__Secure-1PSIDTS")
+			if inTS != "" && curTS != "" && inTS != curTS {
+				if _, superseded := accountSupersededTS[hit.ID][inTS]; superseded {
+					return accountSyncResult{ID: hit.ID, Action: "unchanged"}, nil
+				}
+			}
+		}
+		reenable := hit.Status == "disabled" && hit.FailCount >= maxCookieAuthFailures
+		status := hit.Status
+		if reenable {
+			status = "enabled"
+		}
+		if _, err := getDB().Exec(
+			`UPDATE accounts SET cookie=?, fail_count=0, last_error='', status=? WHERE id=?`,
+			c, status, hit.ID); err != nil {
+			return accountSyncResult{}, err
+		}
+		accountCookieGen[hit.ID]++
+		delete(accountSupersededTS, hit.ID)
+		if hit.Cookie != c {
+			oldCookie = hit.Cookie
+		}
+		if reenable {
+			logf("[cookie] 账号 #%d 收到新 cookie，已从自动停用中恢复", hit.ID)
+		}
+		return accountSyncResult{ID: hit.ID, Action: "updated"}, nil
+	}()
+	if oldCookie != "" {
+		invalidateXSRF(oldCookie)
 	}
-	reenable := hit.Status == "disabled" && hit.FailCount >= maxCookieAuthFailures
-	status := hit.Status
-	if reenable {
-		status = "enabled"
-	}
-	if _, err := getDB().Exec(
-		`UPDATE accounts SET cookie=?, fail_count=0, last_error='', status=? WHERE id=?`,
-		c, status, hit.ID); err != nil {
-		return accountSyncResult{}, err
-	}
-	if reenable {
-		logf("[cookie] 账号 #%d 收到新 cookie，已从自动停用中恢复", hit.ID)
-	}
-	return accountSyncResult{ID: hit.ID, Action: "updated"}, nil
+	return res, err
 }

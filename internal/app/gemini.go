@@ -697,6 +697,7 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 	// 严格绑定例外：绑在别的出口上的号不能借用这个出口，它自己的出口有空位就连号带出口
 	// 一起换；否则三个号各绑一个出口时，第一个号的出口一断，整个请求一个号都换不了（#132）。
 	cookieStr, sapisid, xsrfToken := "", "", ""
+	var cookieGen uint64
 	authUser := 0 // 最终用上的那个号的账号序号（/u/N），匿名为 0
 	var lastCookieErr error
 	tried := map[int64]bool{}
@@ -706,9 +707,11 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 		tried[acct.ID] = true
 		// 归属先记上：这一轮失败了也留痕，面板上看得出是哪个号在坏
 		cookieID, cookieLabel = acct.ID, accountDisplayName(acct)
+		gen := accountCookieGeneration(acct.ID)
 		tok, err := getXSRF(acct.Cookie, acct.AuthUser, proxyURL)
 		if err == nil {
 			cookieStr, sapisid, xsrfToken = acct.Cookie, extractSAPISID(acct.Cookie), tok
+			cookieGen = gen
 			authUser = acct.AuthUser
 			// 只在「还没绑过」或「绑的出口已经没了」时写绑定。
 			//
@@ -730,11 +733,13 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 		if !rotatedOnce[acct.ID] {
 			rotatedOnce[acct.ID] = true
 			if _, _, rerr := rotateAccount(*acct); rerr == nil {
+				gen2 := accountCookieGeneration(acct.ID)
 				if fresh := accountByID(acct.ID); fresh != nil {
 					if tok2, err2 := getXSRF(fresh.Cookie, fresh.AuthUser, proxyURL); err2 == nil {
 						logf("[cookie] 账号 #%d 轮转后恢复可用", acct.ID)
 						acct = fresh
 						cookieStr, sapisid, xsrfToken = fresh.Cookie, extractSAPISID(fresh.Cookie), tok2
+						cookieGen = gen2
 						authUser = fresh.AuthUser
 						if fresh.ProxyID == 0 || !proxyUsableByID(fresh.ProxyID) {
 							bindAccountProxy(fresh.ID, picked.ID)
@@ -1079,9 +1084,8 @@ func streamGenerateOnce(prompt, latest string, mc ModelConfig, pending []pending
 			statusCode, raw, ttfb, setCookie, err = doGeminiRequest(endpoint, body, geminiHeaders, proxyURL, lineCB)
 		}
 		if len(setCookie) > 0 && cookieID > 0 {
-			if merged := mergeSetCookie(cookieStr, setCookie); merged != cookieStr {
-				cookieStr = merged
-				updateAccountCookie(cookieID, merged)
+			if _, updated, wrote := mergeAccountSetCookies(cookieID, setCookie, cookieStr, cookieGen, true); wrote {
+				cookieStr = updated
 			}
 		}
 		// 降级不是出口或 cookie 的错，也不该重试：同一个号再发一次还是降级。

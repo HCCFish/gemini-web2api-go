@@ -75,16 +75,18 @@ func rotateAccount(a CookieAccount) (time.Duration, []string, error) {
 	}
 
 	cookie := a.Cookie
+	var rawSetCookies []string
 	var names []string
 	var psidtsErr, sidccErr error
 	interval := defaultRotateInterval
 
-	c2, n, err := tryRotate1PSIDTS(a.ID, cookie, proxyURL)
+	c2, sc1, n, err := tryRotate1PSIDTS(a.ID, cookie, proxyURL)
 	if err != nil {
 		psidtsErr = err
 		logf("[rotate] 账号 #%d 刷新 1PSIDTS 失败: %v", a.ID, err)
 	} else {
 		cookie = c2
+		rawSetCookies = append(rawSetCookies, sc1...)
 		names = append(names, n...)
 	}
 
@@ -101,7 +103,7 @@ func rotateAccount(a CookieAccount) (time.Duration, []string, error) {
 		// 不发请求。记成错误，只在 1PSIDTS 也没刷到时才返回，面板按钮据此不显示「保活成功」。
 		sidccErr = fmt.Errorf("SIDCC 保活被限流，%s 后再试", left.Round(time.Second))
 	} else {
-		c3, iv, n2, err := rotateSIDCC(cookie, proxyURL)
+		c3, iv, sc2, n2, err := rotateSIDCC(cookie, proxyURL)
 		var rl *rotateRateLimitedError
 		switch {
 		case errors.As(err, &rl):
@@ -114,6 +116,7 @@ func rotateAccount(a CookieAccount) (time.Duration, []string, error) {
 			logf("[rotate] 账号 #%d SIDCC 保活失败: %v", a.ID, err)
 		default:
 			cookie = c3
+			rawSetCookies = append(rawSetCookies, sc2...)
 			names = append(names, n2...)
 			if iv > 0 {
 				interval = iv
@@ -122,10 +125,11 @@ func rotateAccount(a CookieAccount) (time.Duration, []string, error) {
 	}
 
 	names = uniqueKeepOrder(names)
-	if cookie != a.Cookie {
-		old := a.Cookie
-		updateAccountCookie(a.ID, cookie)
-		invalidateXSRF(old)
+	if len(rawSetCookies) > 0 && cookie != a.Cookie {
+		if oldCur, _, wrote := mergeAccountSetCookies(a.ID, rawSetCookies, a.Cookie, 0, false); wrote {
+			invalidateXSRF(oldCur)
+		}
+		invalidateXSRF(a.Cookie)
 	}
 	if len(names) > 0 {
 		logf("[rotate] 账号 #%d 刷新了 %s", a.ID, strings.Join(names, ", "))
@@ -144,21 +148,21 @@ func rotateAccount(a CookieAccount) (time.Duration, []string, error) {
 
 // tryRotate1PSIDTS 用哨兵 payload 换发 1PSIDTS。没 __Secure-1PSID 或距上次不足
 // 60 秒就跳过（不算失败）。
-func tryRotate1PSIDTS(id int64, cookie, proxyURL string) (string, []string, error) {
+func tryRotate1PSIDTS(id int64, cookie, proxyURL string) (string, []string, []string, error) {
 	if cookieValue(cookie, "__Secure-1PSID") == "" {
-		return cookie, nil, nil
+		return cookie, nil, nil, nil
 	}
 	if ok, _ := allow1PSIDTSRotate(id); !ok {
 		logf("[rotate] 账号 #%d 跳过 1PSIDTS 刷新（距上次不足 %s，避免 429）", id, min1PSIDTSInterval)
-		return cookie, nil, nil
+		return cookie, nil, nil, nil
 	}
-	c2, names, err := rotate1PSIDTS(cookie, proxyURL)
+	c2, setCookie, names, err := rotate1PSIDTS(cookie, proxyURL)
 	note1PSIDTSAttempt(id, err)
 	note1PSIDTSProof(id, names, err)
 	if err != nil {
-		return cookie, nil, err
+		return cookie, nil, nil, err
 	}
-	return c2, names, nil
+	return c2, setCookie, names, nil
 }
 
 func allow1PSIDTSRotate(id int64) (bool, time.Duration) {
@@ -224,7 +228,7 @@ func sessionProvenAlive(id int64) bool {
 }
 
 // rotate1PSIDTS POST 哨兵 payload，把响应里的 Set-Cookie 合并回完整 cookie 串。
-func rotate1PSIDTS(cookie, proxyURL string) (string, []string, error) {
+func rotate1PSIDTS(cookie, proxyURL string) (string, []string, []string, error) {
 	subset := cookieSubset(cookie, rotate1PSIDTSCookies)
 	headers := map[string]string{
 		"Accept":         "*/*",
@@ -239,24 +243,24 @@ func rotate1PSIDTS(cookie, proxyURL string) (string, []string, error) {
 	}
 	status, setCookie, respBody, err := rotatePost(rotatePostURL, headers, []byte(rotate1PSIDTSBody), proxyURL)
 	if err != nil {
-		return cookie, nil, err
+		return cookie, nil, nil, err
 	}
 	if status == 401 || status == 403 {
-		return cookie, nil, fmt.Errorf("RotateCookies 1PSIDTS 返回 HTTP %d（Chrome 导出的 cookie 可能受设备绑定限制，建议用 Firefox 重新导出）: %s",
+		return cookie, nil, nil, fmt.Errorf("RotateCookies 1PSIDTS 返回 HTTP %d（Chrome 导出的 cookie 可能受设备绑定限制，建议用 Firefox 重新导出）: %s",
 			status, truncate(string(respBody), 120))
 	}
 	if status != 200 {
-		return cookie, nil, fmt.Errorf("RotateCookies 1PSIDTS 返回 HTTP %d: %s", status, truncate(string(respBody), 120))
+		return cookie, nil, nil, fmt.Errorf("RotateCookies 1PSIDTS 返回 HTTP %d: %s", status, truncate(string(respBody), 120))
 	}
 	merged := mergeSetCookie(cookie, setCookie)
-	return merged, setCookieNames(setCookie), nil
+	return merged, setCookie, setCookieNames(setCookie), nil
 }
 
 // rotateSIDCC 走浏览器 iframe 那条：GET 轮转页拿会话 id，再 POST [658, id]。
-func rotateSIDCC(cookie, proxyURL string) (string, time.Duration, []string, error) {
+func rotateSIDCC(cookie, proxyURL string) (string, time.Duration, []string, []string, error) {
 	id, interval, pageSet, err := fetchRotateParams(cookie, proxyURL)
 	if err != nil {
-		return cookie, 0, nil, err
+		return cookie, 0, nil, nil, err
 	}
 	cookie = mergeSetCookie(cookie, pageSet)
 
@@ -265,17 +269,18 @@ func rotateSIDCC(cookie, proxyURL string) (string, time.Duration, []string, erro
 	headers["Cookie"] = cookie
 	status, setCookie, respBody, err := rotatePost(rotatePostURL, headers, []byte(body), proxyURL)
 	if err != nil {
-		return cookie, 0, nil, err
+		return cookie, 0, nil, nil, err
 	}
 	if status == 429 {
-		return cookie, 0, nil, &rotateRateLimitedError{RetryAfter: rotateRetryAfter(respBody)}
+		return cookie, 0, nil, nil, &rotateRateLimitedError{RetryAfter: rotateRetryAfter(respBody)}
 	}
 	if status != 200 {
-		return cookie, 0, nil, fmt.Errorf("RotateCookies 返回 HTTP %d: %s", status, truncate(string(respBody), 120))
+		return cookie, 0, nil, nil, fmt.Errorf("RotateCookies 返回 HTTP %d: %s", status, truncate(string(respBody), 120))
 	}
 	cookie = mergeSetCookie(cookie, setCookie)
-	names := setCookieNames(append(append([]string{}, pageSet...), setCookie...))
-	return cookie, interval, names, nil
+	allSet := append(append([]string{}, pageSet...), setCookie...)
+	names := setCookieNames(allSet)
+	return cookie, interval, allSet, names, nil
 }
 
 // rotateRateLimitedError 是 RotateCookies 回 429。实测响应体
